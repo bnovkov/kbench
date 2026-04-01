@@ -32,8 +32,9 @@ schema = {
     "setup": {
         "required": False,
         "type": "dict",
-        "schema": {"builddir": {"required": False, "type": "string"},
-                   "buildcmd": {"required": True, "type": "string"}},
+        "schema": {
+            "buildcmd": {"required": True, "type": "string"}
+        },
     },
     "run": {
         "required": True,
@@ -46,6 +47,7 @@ schema = {
                     "rootdir": {"required": True, "type": "string"},
                     "ncpu": {"required": False, "type": "integer"},
                     "builddir": {"required": False, "type": "string"},
+                    "args": {"required": True, "type": "list"},
                     "env": {
                         "required": False,
                         "type": "dict",

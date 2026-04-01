@@ -2,113 +2,122 @@ import os
 import sys
 import glob
 import time
-import tomllib
+import json
 import cerberus
+import tempfile
+import subprocess
 import logging as log
+import util.git as git
 
-from multiprocessing import Process, Semaphore
 from typing import Dict, Set, List
+from multiprocessing import Process, Semaphore
 
-from core.benchmark import BenchmarkRegistry, BenchmarkBase
 from core.metric import MetricRegistry, SysctlMetric
 
-import util.runners as runners
+from util.os import pushd
 import core.schemas.workload_conf
 
 
-class Workload:
-    def __init__(self, configPath: str) -> None:
-        with open(configPath, mode="rb") as file:
-            config = tomllib.load(file)
-
-        v = cerberus.Validator(core.schemas.workload_conf.schema)
-        if not v.validate(config):
-            raise ValueError(f"invalid workload configuration: {v.errors}")
-        config = v.normalized(config)
-
-        self.name = config["info"]["name"]
-        self.benchmark = config["info"]["benchmark"]
-        self.iterations = config["info"].get("iterations", 1)
-        self.run_args = config["info"]["run_args"]
-        if "cmdname" in config["info"]:
-            self.run_args = config["info"]["cmdname"]+ " " + self.run_args
-
-        self.run_args = self.run_args.split(" ")
-
 class WorkloadRegistry:
-    workloads: Dict[str, Workload] = dict()
-    targetBenchmarks: Set[BenchmarkBase] = set()
+    workloads: Dict[str, Dict] = {}
+    benchmarks: Dict[str, Dict] = {}
 
     @staticmethod
-    def loadWorkloads(workloadDirPath: str) -> None:
-        loadedBenchmarks = BenchmarkRegistry.getLoadedBenchmarkNames()
+    def load_workloads(target_workloads: Set[str]) -> None:
+        for name in target_workloads:
+            config_path = os.path.join("./benchmarks", f"{name}.conf")
+            log.debug(f"Processing workload file {config_path}")
 
-        for file in glob.glob(os.path.join(workloadDirPath, "*.toml")):
-            log.debug(f"Processing workload file {file}")
-            w = Workload(file)
+            # Validate the workload configuration file
+            with open(config_path) as file:
+                config = json.load(file)
+            v = cerberus.Validator(core.schemas.workload_conf.schema)
+            if not v.validate(config):
+                raise ValueError(f"invalid workload configuration: {v.errors}")
+            config = v.normalized(config)
+            log.info(f"Registered workload '{name}'")
 
-            # Check if benchmark specified by workload exists
-            if w.benchmark not in loadedBenchmarks:
-                raise ValueError(
-                    f"Workload {w.name} specified non-existent benchmark {w.benchmark}"
-                )
+            bench_name = config["benchmark"]
+            if bench_name in WorkloadRegistry.benchmarks:
+                continue
 
-            WorkloadRegistry.workloads[w.name] = w
-            WorkloadRegistry.targetBenchmarks.add(w.benchmark)
+            # Validate the benchmark configuration file
+            config_path = os.path.join("./benchmarks", f"{name}.conf")
+            with open(config_path) as file:
+                config = json.load(file)
 
-            log.info(f"Registered '{w.name}' workload")
+            v = cerberus.Validator(core.schemas.bench_conf.schema)
+            if not v.validate(config):
+                raise ValueError(f"{bench_name}: invalid benchmark configuration: {v.errors}")
+            config = v.normalized(config)
+            WorkloadRegistry.benchmarks[bench_name] = config
+            log.info("Loaded benchmark configration for '%s'", bench_name)
 
     @staticmethod
-    def runWorkloads() -> Dict:
-        cwd = os.getcwd()
-        func = None
+    def setup_benchmarks():
+        for name, config in WorkloadRegistry.benchmarks:
+            with pushd(os.path.join("./build", name)):
+                if len(os.listdir(".")) != 0:
+                    continue
+                os.mkdir("rundir")
+                match config["src"]:
+                    case {"git": args}:
+                        git.setup_repo("src", args)
+                    case _:
+                        raise ValueError(f"'{name}': No setup procedure was specified")
+
+    @staticmethod
+    def run_workloads(verbose=False) -> Dict:
         sema = Semaphore(1)
 
-        def pausedProc(runner, sema, args, kwargs):
+        def run_paused(workload_conf: Dict, sema, time_output_file: str, silent: bool = None) -> None:
+            env = workload_conf["env"] if "env" in workload_conf else None
+            stdout = subprocess.DEVNULL if silent else None
+            bench_conf = workload["benchmark"]
+            cmd = f"time -p -o {time_output_file} -- {bench_conf['cmd']} {workload_conf['args']}"
+            log.debug("exec: cwd: %s env: %s, cmd: %s", os.getcwd(), env, cmd)
+
             sema.acquire()
-            f = open(os.devnull, "w")
-            sys.stdout = f
-            runner.run(*args, silent=True)
+            subprocess.run(
+                cmd, env=env, stdout=stdout
+            )
             sema.release()
 
         results = {}
+        for name, workload in WorkloadRegistry.workloads.items():
+            run_results = {}
 
-        for name, w in WorkloadRegistry.workloads.items():
-            benchmark = BenchmarkRegistry.registry[w.benchmark]
-            runResults = {}
+            for i in range(0, workload["iterations"]):
+                run_results[i] = {}
+                with tempfile.NamedTemporaryFile() as fp:
+                    process = Process(
+                        target=run_paused,
+                        args=(workload, sema, {}),
+                    )
 
-            for i in range(0, w.iterations):
-                runResults[i] = {}
+                    log.info(f"Running '{name}', run #{i+1}")
 
-                benchmark.preRun()
-                process = Process(
-                    target=pausedProc,
-                    args=(benchmark.runner, sema, [w.run_args], {}),
-                )
+                    sema.acquire()
+                    process.start()
 
-                log.info(f"Running '{w.name}', run #{i+1}")
+                    MetricRegistry.startSamplingThreads()
+                    # Sample diffs before we start the process
+                    MetricRegistry.sampleDiffMetrics()
 
-                sema.acquire()
-                process.start()
+                    start_ts = time.perf_counter()
+                    sema.release()
 
-                MetricRegistry.startSamplingThreads()
-                # Sample diffs before we start the process
-                MetricRegistry.sampleDiffMetrics()
+                    process.join()
+                    end_ts = time.perf_counter()
+                    run_results[i]["time"] = end_ts - start_ts
 
-                startTs = time.perf_counter()
-                sema.release()
+                    MetricRegistry.stop_sampling_threads()
+                    # Sample diffs after the process finished
+                    MetricRegistry.sampleDiffMetrics()
 
-                process.join()
-                endTs = time.perf_counter()
-                runResults[i]["time"] = endTs - startTs
+                    # Save results
+                    run_results[i]["metrics"] = MetricRegistry.fetchResults()
 
-                MetricRegistry.stopSamplingThreads()
-                # Sample diffs after the process finished
-                MetricRegistry.sampleDiffMetrics()
-
-                # Save results
-                runResults[i]["metrics"] = MetricRegistry.fetchResults()
-
-        results[w.name] = runResults
+        results[name] = run_results
 
         return results

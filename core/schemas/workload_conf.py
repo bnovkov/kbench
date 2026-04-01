@@ -9,7 +9,7 @@ schema = {
             "cmdname": {"required": False, "type": "string"},
             "exec_pre": {"required": False, "type": "string"},
             "exec_post": {"required": False, "type": "string"},
-            "run_args": {"required": True, "type": "string"},
+            "args": {"required": True, "type": "string"},
             "iterations": {"required": False, "type": "integer", "default": 1},
         },
     }

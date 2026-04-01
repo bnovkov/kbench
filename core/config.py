@@ -15,6 +15,7 @@ class Defaults:
 class SysInfo:
     def init():
         SysInfo.ncpu = util.os.sysctl("hw.ncpu")
+        SysInfo.build_dir = os.getcwd()
         log.debug(f"Number of CPUs: {SysInfo.ncpu}")
 
 
@@ -35,11 +36,11 @@ class RunConfig:
         self.validateConfig(config)
 
         self.metricsPath = config["metrics"]
-        self.benchmarkSet = None
-        if config["benchmarks"] != "all":
-            self.benchmarkSet = set(config["benchmarks"])
+        self.workloadSet = None
+        if "workloads" in config:
+            self.workloadSet = set(config["workloads"])
 
     def validateConfig(self, config):
         v = cerberus.Validator(core.schemas.run_conf.schema)
         if not v.validate(config):
-            raise ValueError(f"invalid benchmark configuration: {v.errors}")
+            raise ValueError(f"invalid run configuration: {v.errors}")

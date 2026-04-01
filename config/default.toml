@@ -1,3 +1,0 @@
-name = "default"
-benchmarks = "all"
-metrics = "./metrics/vm.toml"

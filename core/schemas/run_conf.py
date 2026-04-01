@@ -1,11 +1,6 @@
+import core.schemas.metrics_conf
+
 schema = {
-    "name": {
-        "required": True,
-        "type": "string",
-    },
-    "benchmarks": {"required": True, "type": ["string", "list"]},
-    "metrics": {
-        "required": True,
-        "type": "string",
-    },
+    "workloads": {"required": True, "type": "list", "default": []},
+    "metrics": {"required": True, "type": "list", "default": [], "schema": core.schemas.metrics_conf.schema},
 }

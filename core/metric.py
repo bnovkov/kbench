@@ -3,7 +3,6 @@ import cerberus
 import datetime
 import logging as log
 
-
 from queue import Queue
 from itertools import chain
 from typing import List, Dict
@@ -15,54 +14,52 @@ import util.os
 
 
 class Metric:
-    def __init__(self, configDict):
+    def __init__(self, config_dict: Dict):
         # Fall back to default sampling rate if none was specified
-        if "sampling_rate" in configDict:
-            self.sampling_rate = configDict["sampling_rate"]
-        else:
-            self.sampling_rate = core.config.Defaults.samplingRate
+        if "sampling_rate" in config_dict:
+            self.sampling_rate = config_dict["sampling_rate"]
 
-    def reset(self):
+    def reset(self) -> None:
         pass
 
-    def sample(self):
+    def sample(self) -> None:
         pass
 
-    def getResults(self):
+    def get_results(self, results_dict: Dict) -> None:
         pass
 
 
 class SysctlMetric(Metric):
-    def __init__(self, configDict) -> None:
-        super().__init__(configDict)
+    def __init__(self, config_dict: Dict) -> None:
+        super().__init__(config_dict)
         self.values: Dict[str, List[int]] = {}
-        self.oids = configDict["oids"]
-        self.name = configDict["name"]
+        self.oids = config_dict["oids"]
+        self.name = config_dict["name"]
 
         for oid in self.oids:
             self.values[oid] = []
 
         log.debug(f"Registered sysctl metric group: '{self.name}'")
 
-    def sample(self):
+    def sample(self) -> None:
         for oid in self.oids:
             self.values[oid].append(util.os.sysctl(oid))
             log.debug(f"Sampled sysctl '{oid}'")
 
-    def getResults(self, resultsDict):
+    def get_results(self, results_dict: Dict) -> None:
         for oid in self.oids:
-            resultsDict["sysctl"][oid] = self.values[oid].copy()
+            results_dict["sysctl"][oid] = self.values[oid].copy()
 
-    def reset(self):
+    def reset(self) -> None:
         for oid in self.oids:
             self.values[oid].clear()
 
-    def getName(self):
+    def getName(self) -> str:
         return "sysctl"
 
 
 class PsMetric(Metric):
-    supportedStats: List[str] = {
+    supported_stats: List[str] = {
         "time",
     }
 
@@ -74,7 +71,7 @@ class PsMetric(Metric):
         self.stats = configDict["stats"]
 
         for stat in self.stats:
-            if stat not in PsMetric.supportedStats:
+            if stat not in PsMetric.supported_stats:
                 raise ValueError(f"Sampling 'ps' stat '{stat}' is not supported yet")
 
             self.valueDict[stat] = []
@@ -112,63 +109,60 @@ class PsMetric(Metric):
 
 
 class MetricRegistry:
-    diffMetrics: List[Metric] = []
-    continuousMetrics: Dict[int, Metric] = {}
+    diff_metrics: List[Metric] = []
+    continuous_metrics: Dict[int, Metric] = {}
     tq: list[(Thread, Event)] = []
 
     @staticmethod
-    def loadMetrics(configPath: str) -> None:
-        with open(configPath, mode="rb") as file:
-            metricsConfig = tomllib.load(file)
-
+    def load_metrics(metrics_list: List[Dict]) -> None:
         v = cerberus.Validator(core.schemas.metrics_conf.schema)
-        if not v.validate(metricsConfig):
-            raise ValueError(f"invalid metrics configuration file: {v.errors}")
 
-        for metricClass, metricDicts in metricsConfig.items():
+        for config in metrics_list.items():
             ctor = None
-            match metricClass:
+            metric_class = next(iter(config))
+            match metric_class:
                 case "sysctl":
                     ctor = SysctlMetric
                 case "ps":
                     ctor = PsMetric
-                case "dtrace":
-                    continue
+                case _:
+                    raise ValueError(f"'{metric_class}': Unknown metric class")
+            if not v.validate(config):
+                raise ValueError(f"invalid metrics configuration: {v.errors}")
 
-            for metricDict in metricDicts:
-                m = ctor(metricDict)
-                if "sampling_rate" in metricDict:
-                    sampling_rate = metricDict["sampling_rate"]
-                    if sampling_rate not in MetricRegistry.continuousMetrics:
-                        MetricRegistry.continuousMetrics[sampling_rate] = []
-                    MetricRegistry.continuousMetrics[sampling_rate].append(m)
-                else:
-                    MetricRegistry.diffMetrics.append(m)
+            m = ctor(config)
+            if "sampling_rate" in config:
+                sampling_rate = config["sampling_rate"]
+                if sampling_rate not in MetricRegistry.continuous_metrics:
+                    MetricRegistry.continuous_metrics[sampling_rate] = []
+                MetricRegistry.continuous_metrics[sampling_rate].append(m)
+            else:
+                MetricRegistry.diff_metrics.append(m)
 
     @staticmethod
-    def sampleDiffMetrics():
-        for m in MetricRegistry.diffMetrics:
+    def sample_diff_metrics():
+        for m in MetricRegistry.diff_metrics:
             m.sample()
 
     @staticmethod
-    def startSamplingThreads():
-        def samplingThread(
-            metrics: List[Metric], samplingRateMs: int, stop: Event
+    def start_sampling_threads():
+        def sampling_thread(
+            metrics: List[Metric], sampling_ms: int, stop: Event
         ) -> None:
-            while not stop.wait(samplingRateMs / 1000.0):
+            while not stop.wait(sampling_ms / 1000.0):
                 for m in metrics:
                     m.sample()
 
         # Create threads for monitoring sysctls
-        if len(MetricRegistry.continuousMetrics) == 0:
+        if len(MetricRegistry.continuous_metrics) == 0:
             return
 
         MetricRegistry.tq.clear()
-        for samplingRate, m in MetricRegistry.continuousMetrics.items():
+        for sampling_rate, m in MetricRegistry.continuous_metrics.items():
             e = Event()
             t = Thread(
-                target=samplingThread,
-                args=(m, samplingRate, e),
+                target=sampling_thread,
+                args=(m, sampling_rate, e),
             )
             MetricRegistry.tq.append((t, e))
 
@@ -176,7 +170,7 @@ class MetricRegistry:
                 t.start()
 
     @staticmethod
-    def stopSamplingThreads():
+    def stop_sampling_threads():
         # Signal the monitoring threads to stop
         for _, e in MetricRegistry.tq:
             e.set()
@@ -185,14 +179,14 @@ class MetricRegistry:
             t.join()
 
     @staticmethod
-    def fetchResults():
+    def fetch_results():
         results = {"sysctl": {}, "ps": {}}
-        for m in MetricRegistry.diffMetrics:
-            m.getResults(results)
+        for m in MetricRegistry.diff_metrics:
+            m.get_results(results)
             m.reset()
 
-        for metricsList in MetricRegistry.continuousMetrics.values():
-            for m in metricsList:
+        for metrics_list in MetricRegistry.continuous_metrics.values():
+            for m in metrics_list:
                 m.getResults(results)
                 m.reset()
 
